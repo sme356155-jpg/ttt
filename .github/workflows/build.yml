@@ -1,0 +1,397 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/tirerecorder
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "TireRecorder"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.example.tirerecorder'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.example.tirerecorder"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Tire Recorder"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/tirerecorder/TireView.java <<'EOF'
+          package com.example.tirerecorder;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.util.AttributeSet;
+          import android.view.View;
+
+          public class TireView extends View {
+
+              private final Paint tirePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint treadPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint hubPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint nutPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+              public TireView(Context context, AttributeSet attrs) {
+                  super(context, attrs);
+                  setClickable(true);
+                  setFocusable(true);
+
+                  tirePaint.setColor(Color.parseColor("#1a1a1a"));
+                  tirePaint.setStyle(Paint.Style.FILL);
+
+                  treadPaint.setColor(Color.parseColor("#000000"));
+                  treadPaint.setStyle(Paint.Style.STROKE);
+                  treadPaint.setStrokeWidth(6f);
+
+                  hubPaint.setColor(Color.parseColor("#555555"));
+                  hubPaint.setStyle(Paint.Style.FILL);
+
+                  nutPaint.setColor(Color.parseColor("#2a2a2a"));
+                  nutPaint.setStyle(Paint.Style.FILL);
+              }
+
+              @Override
+              protected void onDraw(Canvas canvas) {
+                  super.onDraw(canvas);
+
+                  float cx = getWidth() / 2f;
+                  float cy = getHeight() / 2f;
+                  float radius = Math.min(getWidth(), getHeight()) / 2f * 0.8f;
+
+                  canvas.drawCircle(cx, cy, radius, tirePaint);
+
+                  for (int i = 0; i < 8; i++) {
+                      float r = radius * (0.4f + i * 0.07f);
+                      canvas.drawCircle(cx, cy, r, treadPaint);
+                  }
+
+                  canvas.drawCircle(cx, cy, radius * 0.35f, hubPaint);
+
+                  double angleStep = Math.PI * 2 / 5;
+                  float nutRadius = radius * 0.22f;
+                  float nutSize = radius * 0.05f;
+                  for (int i = 0; i < 5; i++) {
+                      double angle = i * angleStep;
+                      float nx = (float) (cx + nutRadius * Math.cos(angle));
+                      float ny = (float) (cy + nutRadius * Math.sin(angle));
+                      canvas.drawCircle(nx, ny, nutSize, nutPaint);
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/tirerecorder/MainActivity.java <<'EOF'
+          package com.example.tirerecorder;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.BroadcastReceiver;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.media.MediaRecorder;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.MediaStore;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.FrameLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+
+              private static final int REQ_MIC = 1;
+              private static final long MESSAGE_DURATION_MS = 3500;
+
+              private TireView tireView;
+              private TextView messageText;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Runnable hideMessage = () -> messageText.setVisibility(View.GONE);
+
+              private MediaRecorder recorder;
+              private ParcelFileDescriptor pfd;
+              private Uri currentUri;
+              private boolean recording = false;
+
+              private BroadcastReceiver shutdownReceiver;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  FrameLayout root = new FrameLayout(this);
+                  root.setBackgroundColor(Color.parseColor("#121212"));
+
+                  int size = (int) (260 * getResources().getDisplayMetrics().density);
+                  tireView = new TireView(this, null);
+                  FrameLayout.LayoutParams tireParams = new FrameLayout.LayoutParams(size, size);
+                  tireParams.gravity = Gravity.CENTER;
+
+                  messageText = new TextView(this);
+                  messageText.setTextColor(Color.parseColor("#e0e0e0"));
+                  messageText.setTextSize(28);
+                  messageText.setVisibility(View.GONE);
+                  FrameLayout.LayoutParams messageParams = new FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+                  messageParams.gravity = Gravity.CENTER;
+
+                  root.addView(tireView, tireParams);
+                  root.addView(messageText, messageParams);
+
+                  setContentView(root);
+
+                  tireView.setOnClickListener(v -> onTireClick());
+
+                  shutdownReceiver = new BroadcastReceiver() {
+                      @Override
+                      public void onReceive(Context context, Intent intent) {
+                          finishRecording();
+                      }
+                  };
+                  IntentFilter filter = new IntentFilter();
+                  filter.addAction(Intent.ACTION_SHUTDOWN);
+                  filter.addAction(Intent.ACTION_BATTERY_LOW);
+                  registerReceiver(shutdownReceiver, filter);
+              }
+
+              private void onTireClick() {
+                  if (recording) {
+                      stopRecording();
+                      return;
+                  }
+
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                      return;
+                  }
+
+                  startRecording();
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+                  super.onRequestPermissionsResult(code, perms, results);
+                  if (code == REQ_MIC) {
+                      if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+                          startRecording();
+                      } else {
+                          Toast.makeText(this, "Microphone permission is required to record", Toast.LENGTH_LONG).show();
+                      }
+                  }
+              }
+
+              private void startRecording() {
+                  try {
+                      String name = "Recording_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.Audio.Media.DISPLAY_NAME, name + ".m4a");
+                      values.put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4");
+                      values.put(MediaStore.Audio.Media.RELATIVE_PATH, "Music/TireRecorder");
+                      values.put(MediaStore.Audio.Media.IS_PENDING, 1);
+
+                      currentUri = getContentResolver().insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values);
+                      pfd = getContentResolver().openFileDescriptor(currentUri, "w");
+
+                      if (Build.VERSION.SDK_INT >= 31) {
+                          recorder = new MediaRecorder(this);
+                      } else {
+                          recorder = new MediaRecorder();
+                      }
+                      recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+                      recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                      recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                      recorder.setAudioEncodingBitRate(128000);
+                      recorder.setAudioSamplingRate(44100);
+                      recorder.setOutputFile(pfd.getFileDescriptor());
+                      recorder.prepare();
+                      recorder.start();
+
+                      recording = true;
+                      showMessage("OK");
+                  } catch (Exception e) {
+                      cleanupFailedRecording();
+                      Toast.makeText(this, "Could not start recording", Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void stopRecording() {
+                  finishRecording();
+                  showMessage("END");
+              }
+
+              private void finishRecording() {
+                  if (!recording) return;
+                  boolean ok = true;
+                  try {
+                      recorder.stop();
+                  } catch (RuntimeException e) {
+                      ok = false;
+                  }
+                  try {
+                      recorder.release();
+                  } catch (Exception ignored) {
+                  }
+                  recorder = null;
+
+                  try {
+                      if (pfd != null) pfd.close();
+                  } catch (Exception ignored) {
+                  }
+                  pfd = null;
+
+                  if (ok && currentUri != null) {
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.Audio.Media.IS_PENDING, 0);
+                      getContentResolver().update(currentUri, values, null, null);
+                  } else if (currentUri != null) {
+                      getContentResolver().delete(currentUri, null, null);
+                  }
+
+                  currentUri = null;
+                  recording = false;
+              }
+
+              private void cleanupFailedRecording() {
+                  if (recorder != null) {
+                      try {
+                          recorder.release();
+                      } catch (Exception ignored) {
+                      }
+                      recorder = null;
+                  }
+                  try {
+                      if (pfd != null) pfd.close();
+                  } catch (Exception ignored) {
+                  }
+                  pfd = null;
+                  if (currentUri != null) {
+                      getContentResolver().delete(currentUri, null, null);
+                      currentUri = null;
+                  }
+                  recording = false;
+              }
+
+              private void showMessage(String text) {
+                  handler.removeCallbacks(hideMessage);
+                  messageText.setText(text);
+                  messageText.setVisibility(View.VISIBLE);
+                  handler.postDelayed(hideMessage, MESSAGE_DURATION_MS);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (recording) {
+                      finishRecording();
+                  }
+                  try {
+                      unregisterReceiver(shutdownReceiver);
+                  } catch (Exception ignored) {
+                  }
+                  handler.removeCallbacks(hideMessage);
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TireRecorder-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
